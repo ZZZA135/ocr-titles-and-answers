@@ -30,6 +30,15 @@ CREATE INDEX IF NOT EXISTS idx_norm_stem ON questions(norm_stem);
 """
 
 
+def _stem_grams(norm: str) -> set:
+    """题干归一化后的二字组（短题干退化成单字集合）。"""
+    if not norm:
+        return set()
+    if len(norm) == 1:
+        return {norm}
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
 def resolve_answer_text(letter: Optional[str], options: Dict[str, str],
                         fallback_text: Optional[str] = None) -> Optional[str]:
     """由答案字母还原答案文字；字母不在选项里时保留原文字答案。"""
@@ -46,11 +55,24 @@ class AnswerStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._cache: Optional[List[Question]] = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+
+    # ---------------- 缓存 ----------------
+    def _invalidate(self) -> None:
+        self._cache = None
+
+    def _all_questions(self) -> List[Question]:
+        """整库题目（带缓存）。一次查询要拿全库比对，不能每题都重新读一遍数据库。"""
+        with self._lock:
+            if self._cache is None:
+                rows = self._conn.execute("SELECT * FROM questions ORDER BY id").fetchall()
+                self._cache = [self._row_to_question(r) for r in rows]
+            return self._cache
 
     # ---------------- 写入 ----------------
     @staticmethod
@@ -66,8 +88,8 @@ class AnswerStore:
             return False
         if similarity(norm, other_norm) < threshold:
             return False
-        a = [normalize_text(v) for v in (options or {}).values() if v]
-        b = [normalize_text(v) for v in (other_options or {}).values() if v]
+        a = [normalize_text(v, strip_number=False) for v in (options or {}).values() if v]
+        b = [normalize_text(v, strip_number=False) for v in (other_options or {}).values() if v]
         a = [x for x in a if x]
         b = [x for x in b if x]
         if not a or not b:
@@ -92,14 +114,36 @@ class AnswerStore:
                 "answer_text": r["answer_text"],
             } for r in self._conn.execute(
                 "SELECT id, norm_stem, options_json, answer_letter, answer_text FROM questions")]
+            # 题干二字组倒排表：判重时先取“字面有重叠”的少量候选，
+            # 不再是每道新题都和整库逐条比（几千题的库也能秒进）
+            grams: List[set] = []
+            index: Dict[str, List[int]] = {}
+            for e in existing:
+                g = _stem_grams(e["norm"])
+                e["_grams"] = g
+                for bg in g:
+                    index.setdefault(bg, []).append(len(grams))
+                grams.append(g)
+
             for q in questions:
                 norm = normalize_text(q.stem)
                 if not norm:
                     skipped += 1
                     continue
-                dup = next((e for e in existing
-                            if self._is_duplicate(norm, q.options, e["norm"], e["options"],
-                                                  dedupe_threshold)), None)
+                g = _stem_grams(norm)
+                candidates = set()
+                for bg in g:
+                    candidates.update(index.get(bg, ()))
+                dup = None
+                for pos in candidates:
+                    e = existing[pos]
+                    small = min(len(g), len(e["_grams"])) or 1
+                    if len(g & e["_grams"]) / small < 0.45:
+                        continue
+                    if self._is_duplicate(norm, q.options, e["norm"], e["options"],
+                                          dedupe_threshold):
+                        dup = e
+                        break
                 if dup is not None:
                     skipped += 1
                     if (not dup["answer_letter"] and not dup["answer_text"]) and (q.answer_letter or q.answer_text):
@@ -126,9 +170,14 @@ class AnswerStore:
                 existing.append({
                     "id": cursor.lastrowid, "norm": norm, "options": dict(q.options),
                     "answer_letter": q.answer_letter, "answer_text": answer_text,
+                    "_grams": g,
                 })
+                for bg in g:
+                    index.setdefault(bg, []).append(len(grams))
+                grams.append(g)
                 added += 1
             self._conn.commit()
+            self._invalidate()
         return added, skipped
 
     def update_question(self, qid: int, stem: str, options: Dict[str, str],
@@ -143,11 +192,13 @@ class AnswerStore:
                  answer_text, normalize_text(stem), qid),
             )
             self._conn.commit()
+            self._invalidate()
 
     def delete_question(self, qid: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM questions WHERE id=?", (qid,))
             self._conn.commit()
+            self._invalidate()
 
     # ---------------- 读取 ----------------
     def count(self) -> int:
@@ -195,6 +246,7 @@ class AnswerStore:
             n = self._conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
             self._conn.execute("DELETE FROM questions")
             self._conn.commit()
+            self._invalidate()
         return int(n)
 
     def get_question(self, qid: int) -> Optional[Question]:
@@ -202,9 +254,9 @@ class AnswerStore:
             row = self._conn.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()
         return self._row_to_question(row) if row else None
 
-    def search(self, query: str, top_n: int = 3, threshold: float = 0.45) -> List[ScanHit]:
-        questions = [q for _, q in self.list_questions()]
-        return find_matches(query, questions, top_n=top_n, threshold=threshold)
+    def search(self, query: str, top_n: int = 3, threshold: float = 0.0) -> List[ScanHit]:
+        """按题干找答案，返回按把握度排序的结果（是否展示由界面按 95% 截断）。"""
+        return find_matches(query, self._all_questions(), top_n=top_n, threshold=threshold)
 
     def close(self) -> None:
         with self._lock:

@@ -18,7 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import List, Optional, Tuple
 
-from .match import find_matches, map_answer_to_user_options
+from .match import MIN_CONFIDENCE, find_matches
 from .ocr import BACKEND_GPU, OcrEngine, dml_available
 from .parse import OPTION_LETTERS, Question, parse_questions, suspicious_reason
 from .store import AnswerStore
@@ -133,6 +133,10 @@ class App(tk.Tk):
         ttk.Button(btns, text="清空", command=lambda: (self.query_text.delete("1.0", "end"),
                                                        self._clear_result())).pack(side="left", padx=6)
 
+        self.strict_var = tk.BooleanVar(value=bool(self.settings.get("only_confident", True)))
+        ttk.Checkbutton(btns, text="只显示把握度 ≥95% 的结果", variable=self.strict_var,
+                        command=self._toggle_strict).pack(side="right")
+
         res = ttk.LabelFrame(tab, text="查询结果", padding=8)
         res.pack(fill="both", expand=True, pady=(10, 0))
         self.result = tk.Text(res, wrap="word", font=(UI_FONT, 11), relief="flat",
@@ -156,6 +160,9 @@ class App(tk.Tk):
             "或者直接截个题目的图，点“粘贴截图查”。\n"
             "一次贴多道题、或截一张含多道题的整屏图，会逐题把答案都列出来。\n"
             "答案会给两样东西：正确选项的文字内容，以及它在你所贴选项里的字母。\n"
+
+            "只显示把握度 ≥95% 的结果：题干、选项、答案落点三样都对得上才算数，\n"
+            "没把握的题一律不给答案（宁可空着，也不给错答案）。\n"
             "从学习通/超星复制下来的整段（含“我的答案：A”“得分：4.3分”）可以直接贴，会自动去掉这些噪声。",
             "hint")
 
@@ -242,6 +249,14 @@ class App(tk.Tk):
         self.settings["use_gpu"] = want
         save_settings(self.settings)
 
+    def _toggle_strict(self):
+        """记下“只显示高把握度结果”的选择。"""
+        self.settings["only_confident"] = bool(self.strict_var.get())
+        save_settings(self.settings)
+
+    def _min_conf(self) -> float:
+        return MIN_CONFIDENCE if getattr(self, "strict_var", None) and self.strict_var.get() else 0.0
+
     def _update_engine_label(self):
         backend = self.ocr.backend
         text = "识别引擎：" + ("CPU（纯处理器）" if backend == "CPU" else backend)
@@ -280,38 +295,48 @@ class App(tk.Tk):
         return q.stem + "\n" + "\n".join(f"{k}. {v}" for k, v in q.options.items() if v)
 
     def _render_multi_answers(self, questions: List[Question]):
-        """一次贴/截多道题：每道题各给一份答案，而不是只挑一道。"""
+        """一次贴/截多道题：每道题各给一份答案，而不是只挑一道。
+
+        只有把握度够高的题才显示答案：宁可空着，也不能把错答案给出去。
+        """
+        limit = self._min_conf()
         entries = []
         for q in questions:
             try:
-                hits = self.store.search(self._question_probe(q), top_n=1)
+                hits = self.store.search(self._question_probe(q), top_n=3)
             except Exception:
                 hits = []
-            entries.append((q, hits[0] if hits else None))
-        self.current_hits = [h for _, h in entries if h is not None]
+            entries.append((q, hits))
 
-        found = sum(1 for _, h in entries if h is not None)
+        confident = sum(1 for _, hits in entries if hits and hits[0].score >= limit)
+        self.current_hits = [hits[0] for _, hits in entries if hits and hits[0].score >= limit]
+
         self._start_write()
         w = self.result.insert
         w("end", f"共 {len(entries)} 道题，下面逐题给答案", "label")
-        w("end", f"（查到 {found} 题；题目顺序、选项顺序不同都不影响，答案按文字换算到你这里的选项）\n", "hint")
-        for i, (q, h) in enumerate(entries, start=1):
+        if limit:
+            w("end", f"（只显示把握度 ≥{int(limit * 100)}% 的 {confident} 题；"
+                     f"其余 {len(entries) - confident} 题没把握，不显示答案）\n", "hint")
+        else:
+            w("end", f"（查到 {confident} 题；题目顺序、选项顺序不同都不影响）\n", "hint")
+        for i, (q, hits) in enumerate(entries, start=1):
             w("end", f"\n{i}. 第 {q.qno or '?'} 题  {q.stem[:42]}\n", "label")
-            if h is None:
-                w("end", "   答案库里没有找到这道题 —— 确认对应的答案图片已导入，"
-                        "或到「答案库」里核对题干。\n", "warn")
+            hit = hits[0] if hits else None
+            if hit is None or hit.score < (limit or 0.45):
+                if hit is None:
+                    w("end", "   答案库里没有找到这道题 —— 确认对应的答案图片已导入，"
+                            "或到「答案库」里核对题干。\n", "warn")
+                else:
+                    w("end", f"   把握度只有 {hit.percent}%（低于 {int((limit or 0.45) * 100)}%），"
+                            f"不显示答案，免得给错。\n", "warn")
                 continue
-            pct = int(round(h.score * 100))
             w("end", "   正确答案  ", "label")
-            w("end", f"{h.question.answer_display}\n", "answer2")
-            mapped = map_answer_to_user_options(h.question, h.user_options)
-            if mapped:
-                w("end", f"   在你贴的选项里对应：{'、'.join(mapped)}", "optcorrect")
-            elif h.user_options:
-                w("end", "   你贴的选项里没找到完全对应的说法，以上面的答案文字为准。", "warn")
-            w("end", f"   相似度 {pct}%\n", "meta")
-            if pct < 60:
-                w("end", "   ⚠ 相似度偏低，先核对题干是不是同一道题。\n", "warn")
+            w("end", f"{hit.question.answer_display}\n", "answer2")
+            if hit.answer_letters:
+                w("end", f"   在你贴的选项里对应：{'、'.join(hit.answer_letters)}\n", "optcorrect")
+            elif hit.user_options:
+                w("end", "   你贴的选项里没找到完全对应的说法，以上面的答案文字为准。\n", "warn")
+            w("end", f"   把握度 {hit.percent}%（题干 {int(round(hit.stem_score * 100))}%）\n", "meta")
         w("end", "\n")
         self._end_write()
 
@@ -347,36 +372,57 @@ class App(tk.Tk):
         self.result.configure(state="disabled")
 
     def _render_hits(self, query: str, hits):
+        limit = self._min_conf()
         top = hits[0]
         q: Question = top.question
-        percent = int(round(top.score * 100))
+        self.current_hits = [top]
         self._start_write()
         w = self.result.insert
 
-        w("end", f"匹配到：第 {q.qno or '?'} 题", "label")
-        w("end", f"    相似度 {percent}%\n", "meta")
-        if percent < 80:
-            w("end", "⚠ 相似度不高，先核对题干是否为同一道题；不对就在下面候选里挑。\n", "warn")
+        floor = limit or 0.45
+        if top.score < floor:
+            w("end", f"没有把握度 ≥{int(floor * 100)}% 的结果。\n\n", "warn")
+            detail = f"题干 {int(round(top.stem_score * 100))}%"
+            if top.option_score is not None:
+                detail += f" · 选项 {int(round(top.option_score * 100))}%"
+            w("end", f"最接近的是答案库里第 {q.qno or '?'} 题，但把握度只有 {top.percent}%（{detail}），"
+                    f"按你的设置不显示答案。\n", "label")
+            w("end", "\n可以这样提高命中率：\n"
+                    "  · 把 A/B/C/D 选项也一起贴进来（选项能帮我确认是哪道题）；\n"
+                    "  · 截图时整道题都框进来，别裁掉题干或选项；\n"
+                    "  · 答案库里导入的是同一份卷子的答案页。\n", "hint")
+            if self._ocr_note:
+                w("end", "\n" + self._ocr_note + "\n", "warn")
+                self._ocr_note = ""
+            self._end_write()
+            return
+
+        w("end", f"匹配到答案库里第 {q.qno or '?'} 题", "label")
+        detail = f"题干 {int(round(top.stem_score * 100))}%"
+        if top.option_score is not None:
+            detail += f" · 选项 {int(round(top.option_score * 100))}%"
+        w("end", f"    把握度 {top.percent}%（{detail}）\n", "meta")
 
         w("end", "\n正确答案  ", "label")
         w("end", f"{q.answer_display}\n", "answer")
 
-        mapped = map_answer_to_user_options(q, top.user_options)
-        if mapped:
+        if top.answer_letters:
             w("end", "在你贴的选项里对应：", "label")
-            w("end", f"  {'、'.join(mapped)}  \n", "answer")
+            w("end", f"  {'、'.join(top.answer_letters)}  \n", "answer")
         elif top.user_options:
             w("end", "你贴的选项里没找到完全对应的说法，以上面的答案文字为准。\n", "warn")
         else:
             w("end", "（把 A/B/C/D 选项一起贴进来，我还能算出它在你卷面上是第几个字母）\n", "meta")
 
-        if q.options:
-            w("end", "\n原图里的完整选项：\n", "label")
-            correct_letters = set(q.answer_letter or "")
-            for letter in sorted(q.options):
+        shown_options = top.user_options or q.options
+        if shown_options:
+            title = "你贴的选项（✔ 是答案）：" if top.user_options else "原图里的完整选项："
+            w("end", f"\n{title}\n", "label")
+            correct_letters = set(top.answer_letters or ([] if top.user_options else q.answer_letter or ""))
+            for letter in sorted(shown_options):
                 mark = "✔ " if letter in correct_letters else "   "
                 tag = "optcorrect" if letter in correct_letters else "opt"
-                w("end", f"{mark}{letter}. {q.options[letter]}\n", tag)
+                w("end", f"{mark}{letter}. {shown_options[letter]}\n", tag)
 
         if q.source:
             w("end", f"\n来源：{Path(q.source).name}", "meta")
@@ -387,12 +433,13 @@ class App(tk.Tk):
             else:
                 w("end", "\n", "meta")
 
-        others = [h for h in hits[1:] if h.score >= 0.45]
-        if others:
-            w("end", "\n其他可能：\n", "label")
-            for i, h in enumerate(others, start=1):
-                w("end", f"  {i}. 第 {h.question.qno or '?'} 题（{int(h.score*100)}%）"
-                        f" {h.question.stem[:46]}\n", "meta")
+        if not limit:
+            others = [h for h in hits[1:] if h.score >= 0.45]
+            if others:
+                w("end", "\n其他可能：\n", "label")
+                for i, h in enumerate(others, start=1):
+                    w("end", f"  {i}. 第 {h.question.qno or '?'} 题（{h.percent}%）"
+                            f" {h.question.stem[:46]}\n", "meta")
         if self._ocr_note:
             w("end", "\n" + self._ocr_note + "\n", "warn")
             self._ocr_note = ""
@@ -402,19 +449,10 @@ class App(tk.Tk):
     def _render_no_hit(self, query: str):
         self._start_write()
         w = self.result.insert
-        w("end", "答案库里没有找到足够相似的题目。\n\n", "warn")
-        # 关键词兜底：拿最长的中文片段去库里做包含搜索
-        tokens = re.findall(r"[\u4e00-\u9fff]{3,}", query)
-        token = max(tokens, key=len) if tokens else query[:8]
-        rows = self.store.list_questions(keyword=token)[:12]
-        if rows:
-            w("end", f"不过有 {len(rows)} 条题目包含“{token}”，看看是不是这道：\n", "label")
-            for _, q in rows:
-                w("end", f"  第 {q.qno} 题  {q.stem[:40]}  →  {q.answer_display[:40]}\n", "meta")
-            w("end", "\n把题干多贴几句再查会更准。\n", "hint")
-        else:
-            w("end", "要么题干贴得太短，要么这些答案图片还没导入。\n", "hint")
-            w("end", "先到「导入答案」页把答案图片导进来，再来查。\n", "hint")
+        w("end", "答案库里没有找到这道题。\n\n", "warn")
+        w("end", "先确认「导入答案」页里已经导入了这份卷子的答案图片；已经导入的话，"
+                "多半是题干被截短、或者题干里混进了别的东西 —— "
+                "把整道题（连同 A/B/C/D 选项）一起贴进来再查。\n", "hint")
         if self._ocr_note:
             w("end", "\n" + self._ocr_note + "\n", "warn")
             self._ocr_note = ""

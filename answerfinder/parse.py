@@ -23,7 +23,7 @@ OPTION_LETTERS = "ABCDEFGH"
 
 # 页脚 / 进度之类
 _FOOTER_RE = re.compile(
-    r"^(第\s*\d+\s*页(?:\s*[,，/]?\s*共\s*\d+\s*页)?|\d+\s*/\s*\d+|共\s*\d+\s*页|[-—–_=]{3,})$"
+    r"^(第\s*\d+\s*页(?:\s*[,，/]?\s*共\s*\d+\s*页)?|共\s*\d+\s*页|[-—–_=]{3,})$"
 )
 
 # 平台 UI 噪声（整行丢弃）
@@ -46,6 +46,13 @@ _NOISE_LINE_RES = [
     # 大题标题："1.单选题(共36题)"
     re.compile(r"^\d{1,3}\s*[\.、．]?\s*(?:单选题|多选题|单项选择题|多项选择题|不定项选择题|判断题|填空题|简答题)"
                r"\s*[\(（]?\s*共\s*\d+\s*题?\s*[\)）]?$"),
+    # 网页卷面的页码条：一整行只有几个题号数字（"6 7 8 9 10" / "16 17 18 19"）
+    re.compile(r"^\d{1,3}(?:\s+\d{1,3}){2,}$"),
+    # 卷头信息（超星/mooc 网页版）
+    re.compile(r"^题量\s*[:：]"),
+    re.compile(r"^作业$"),
+    re.compile(r"^一[\.．、]\s*单选题"),
+    re.compile(r"^\d{1,3}\s*题\s*[，,]?\s*\d+\s*分$"),
 ]
 
 # 行内噪声片段（直接删掉）
@@ -325,8 +332,10 @@ def _detect_option(piece: str, expected_idx: int) -> tuple[Optional[str], Option
     if m:
         letter = m.group(1)
         body = m.group(2).strip()
+        second = text[1:2]
         if letter.isupper() and OPTION_LETTERS.find(letter) == expected_idx and body \
                 and not re.match(r"[a-z]", body) \
+                and not (second.isascii() and second.isalpha()) \
                 and (re.search(_CJK, body) or re.search(r"\d", body)) and len(body) <= 220:
             return letter, body
     return None, None
@@ -344,6 +353,10 @@ def _option_letter_of(line: str) -> Optional[str]:
         m = rx.match(text)
         if m:
             return m.group(1).upper()
+    # 网页卷面常见“B 1/8”这种字母+空格+正文；只认短正文，避免把英文开头的题干当成选项
+    m = _OPT_SPACE_RE.match(text)
+    if m and len(m.group(2)) <= 30 and not re.match(r"[a-z]{2,}", m.group(2)):
+        return m.group(1).upper()
     return None
 
 
@@ -364,7 +377,7 @@ def _should_absorb_abstract(b: "_Builder", line: str, next_line: str) -> bool:
     text = (line or "").strip()
     if not text or len(text) > 40 or text[0] in "✓√✗×":
         return False
-    if _option_letter_of(text):
+    if _option_letter_of(text) or _detect_option(text, b.expected_idx)[0]:
         return False
     # 题干行常以空的括号收尾（“…的是（）”），选项正文不会这样
     if re.search(r"[（(]\s*[）)]\s*$", text):
@@ -421,6 +434,8 @@ class _Builder:
         self.two_line = False
         # "正确答案：" 后面空着、答案在下一行时，记下待填的类别
         self.pending_kind: Optional[str] = None
+        # 当前行的下一行（判断折行还是丢字母时要用）
+        self.lookahead: str = ""
 
     def _set_answer(self, kind: str, letters: Optional[str], text: Optional[str]) -> None:
         if kind == "correct":
@@ -481,11 +496,44 @@ class _Builder:
                 and self.last_target in self.q.options):
             self.absorb_abstract_option(text)
             return
+        # 网页卷面（超星/mooc）的选项字母画在圆圈里，OCR 常把某一个字母整个吃掉，
+        # 剩下的正文就“粘”到上一个选项上。这行正文若是完整的一句选项，就还它一个字母。
+        if self._looks_like_new_option(text):
+            self.absorb_abstract_option(text)
+            return
         if self.last_target and self.last_target != "stem" and self.last_target in self.q.options:
             self.q.options[self.last_target] = _join_text(self.q.options[self.last_target], text)
         else:
             self.q.stem = _join_text(self.q.stem, text)
             self.last_target = "stem"
+
+    def _looks_like_new_option(self, text: str) -> bool:
+        """正文行看起来是不是“丢了字母的下一个选项”。
+
+        只在已经进入选项区、还没排满 A~E 时启用；上一行以逗号/顿号/连词收尾，
+        或这一行以连词开头，都当成折行续写，不动它。
+        """
+        if self.expected_idx >= 5:
+            return False
+        if self.last_target in (None, "stem") or self.last_target not in self.q.options:
+            return False
+        prev = (self.q.options.get(self.last_target) or "").strip()
+        if len(prev) < 2 or len(text) > 60:
+            return False
+        if prev[-1] in "，,、；;：:（(的和与或及等为是在":
+            return False
+        if text[0] in "，,、；;：:）)的和与或及等为是在":
+            return False
+        if text.endswith("。") and not prev.endswith("。"):
+            return False
+        # 看下一行：如果下一行正好是“我本来要补的那个字母”（比如 C. 洋地黄…），
+        # 说明这一行只是上一题的折行续写，不能拆成新选项。
+        nxt = (self.lookahead or "").strip()
+        if nxt:
+            nxt_letter = _option_letter_of(nxt) or _detect_option(nxt, self.expected_idx)[0]
+            if nxt_letter and OPTION_LETTERS.find(nxt_letter) <= self.expected_idx:
+                return False
+        return True
 
     def _first_empty_option(self) -> Optional[str]:
         for letter in OPTION_LETTERS:
@@ -603,6 +651,7 @@ def parse_questions(text_or_lines: Iterable[str] | str, source: str = "") -> Lis
             continue   # 第一题之前的标题、广告之类
 
         b.raw.append(line)
+        b.lookahead = next_line
         # 选项字母被 ✓/✗ 图标挤掉时，这行正文要按顺序补成缺失的选项
         if _should_absorb_abstract(b, line, next_line):
             b.absorb_abstract_option(line)
